@@ -27,10 +27,30 @@
 #include <linux/uaccess.h>
 #include <linux/string.h>
 #include <linux/uidgid.h>
+#include <linux/workqueue.h>
 
 #include "susfs_abi.h"
 #include "susfs_priority_uid.h"
 #include "susfs_log.h"
+#include "symbol_resolver.h"	/* find_kernel_symbol_exact_any: module symbol */
+#include "susfs_hook_engine.h"	/* susfs_hook_override: the hook resolver's table */
+#include "hk_inline.h"		/* entry-stub inline hook for KernelSU's observer */
+
+/* KernelSU's package observer callback (kernel/manager/pkg_observer.c,
+ * "ksu_defer_track_throne"): called from /data/system's fsnotify event, i.e. on
+ * every package install/uninstall/update.  It starts with paciasp, so it is
+ * hooked through the entry stub (susfs_ksu_stub.S). */
+extern void susfs_ksu_observer_stub(void);
+extern unsigned long susfs_ksu_observer_tramp;
+static struct hk_inline ksu_observer_hook;
+static bool ksu_observer_armed;
+
+/* Last package list the manager sent.  Re-reads use it, because the fsnotify
+ * event only says "something under /data/system changed", not which packages
+ * are wanted. */
+static char *priority_apps;
+static struct work_struct priority_rebuild_work;
+static bool priority_work_inited;
 
 #define PRIORITY_UID_MIN 10000
 #define PRIORITY_UID_MAX 19999
@@ -170,9 +190,47 @@ static int priority_rebuild(const char *apps)
 
 int susfs_priority_uid_set(const char *apps)
 {
+	char *copy;
+
 	if (!apps)
 		return -EINVAL;
+	copy = kstrdup(apps, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	mutex_lock(&priority_lock);
+	kfree(priority_apps);
+	priority_apps = copy;
+	mutex_unlock(&priority_lock);
 	return priority_rebuild(apps);
+}
+
+/* KernelSU observer hit (entry stub on ksu_handle_inode_event, fsnotify
+ * context): only defer, and only for packages.list like KernelSU itself.
+ * The rebuild reads /data/system/packages.list, which may sleep. */
+void susfs_priority_observer_hit(const void *qstr)
+{
+	const u32 *q = (const u32 *)qstr;
+
+	/* struct qstr in 5.15: hash @0, len @4, name @8. */
+	if (!q || q[1] != 13 || memcmp(*(const void *const *)(q + 2),
+				       "packages.list", 13))
+		return;
+	if (priority_work_inited && priority_apps)
+		schedule_work(&priority_rebuild_work);
+}
+
+static void priority_rebuild_work_fn(struct work_struct *w)
+{
+	char *apps;
+
+	mutex_lock(&priority_lock);
+	apps = priority_apps ? kstrdup(priority_apps, GFP_KERNEL) : NULL;
+	mutex_unlock(&priority_lock);
+	if (!apps)
+		return;
+	SUSFS_LOGI("priority_uid: observer event, re-reading packages.list\n");
+	priority_rebuild(apps);
+	kfree(apps);
 }
 
 bool susfs_priority_uid_filtered(uid_t uid)
@@ -212,7 +270,7 @@ void susfs_priority_uid_supercall(void __user **arg)
 	if (!info->app_strings[0])
 		err = -EINVAL;
 	else
-		err = priority_rebuild(info->app_strings);
+		err = susfs_priority_uid_set(info->app_strings);
 out:
 	if (copy_to_user(&((struct st_susfs_priority_uid_filter __user *)*arg)->err,
 			 &err, sizeof(err)))
@@ -225,17 +283,10 @@ out:
 /* ---- module parameter: same list, easier to drive from a shell during tests ---- */
 static int priority_filter_param_set(const char *val, const struct kernel_param *kp)
 {
-	char *apps;
-	int err;
-
-	if (!val)
-		return -EINVAL;
-	apps = kstrdup(val, GFP_KERNEL);
-	if (!apps)
-		return -ENOMEM;
-	err = priority_rebuild(apps);
-	kfree(apps);
-	return err;
+	/* susfs_priority_uid_set() also records the list for the observer
+	 * rebuild; rebuilding directly left priority_apps NULL, so observer
+	 * events could never trigger a re-read (measured). */
+	return susfs_priority_uid_set(val);
 }
 
 static const struct kernel_param_ops priority_filter_ops = {
@@ -268,6 +319,35 @@ void susfs_priority_exit(void)
 int susfs_priority_uid_init(void)
 {
 	struct susfs_priority_bitmap *bitmap;
+	int err;
+
+	INIT_WORK(&priority_rebuild_work, priority_rebuild_work_fn);
+	priority_work_inited = true;
+
+	/* Follow KernelSU's own package observer: the entry-stub form is PAC-safe
+	 * (the callback starts with paciasp).  Not fatal: without it the list is
+	 * rebuilt only when the manager sends the command again.
+	 *
+	 * The hook resolver ignores module symbols by design, and this one lives
+	 * in the kernelsu module, so hand its address over through the override
+	 * table (found with the any-symbol lookup). */
+	{
+		unsigned long obs_addr = find_kernel_symbol_exact_any(
+			"ksu_handle_inode_event");
+
+		if (obs_addr)
+			susfs_hook_override("ksu_handle_inode_event", obs_addr);
+	}
+	err = hk_inline_hook_stub(&ksu_observer_hook, "ksu_handle_inode_event",
+				  (unsigned long)susfs_ksu_observer_stub,
+				  &susfs_ksu_observer_tramp);
+	if (!err) {
+		ksu_observer_armed = true;
+		SUSFS_LOGI("priority_uid: KernelSU observer hook armed\n");
+	} else {
+		SUSFS_LOGI("priority_uid: KernelSU observer hook unavailable %d; "
+			   "manual re-set only\n", err);
+	}
 
 	/* The module parameter is parsed BEFORE the layers run, so a
 	 * priority_filter=... on the load line has already published a real
@@ -295,10 +375,20 @@ void susfs_priority_uid_exit(void)
 {
 	struct susfs_priority_bitmap *bitmap;
 
+	if (priority_work_inited) {
+		cancel_work_sync(&priority_rebuild_work);
+		priority_work_inited = false;
+	}
+	if (ksu_observer_armed) {
+		hk_inline_unhook(&ksu_observer_hook);
+		ksu_observer_armed = false;
+	}
 	mutex_lock(&priority_lock);
 	bitmap = rcu_dereference_protected(priority_bitmap,
 					   lockdep_is_held(&priority_lock));
 	rcu_assign_pointer(priority_bitmap, NULL);
+	kfree(priority_apps);
+	priority_apps = NULL;
 	mutex_unlock(&priority_lock);
 	if (bitmap)
 		kfree_rcu(bitmap, rcu);
